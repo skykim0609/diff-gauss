@@ -105,10 +105,10 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 
   glm::mat3 cov = glm::transpose(T) * glm::transpose(Vrk) * T;
 
-  // Apply low-pass filter: every Gaussian should be at least
-  // one pixel wide/high. Discard 3rd row and column.
-  cov[0][0] += 0.3f;
-  cov[1][1] += 0.3f;
+  // Discard 3rd row and column. The low-pass dilation (+0.3 px^2 on the diagonal)
+  // is applied once by the caller (preprocess), which also derives the antialiasing
+  // compensation from the undilated determinant. Previously it was applied here AND
+  // in preprocess (0.6 px^2 total), inconsistent with the backward's single dilation.
   return { float(cov[0][0]), float(cov[0][1]), float(cov[1][1]) };
 }
 
@@ -227,7 +227,8 @@ __global__ void preprocessCUDA(int P, int D, int M,
   float4* conic_opacity,
   const dim3 grid,
   uint32_t* tiles_touched,
-  bool prefiltered)
+  bool prefiltered,
+  bool antialiasing)
 {
   auto idx = cg::this_grid().thread_rank();
   if (idx >= P)
@@ -274,9 +275,20 @@ __global__ void preprocessCUDA(int P, int D, int M,
   }
   // Compute 2D screen-space covariance matrix
   float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
+  
+  constexpr float h_var = 0.3f;
+	const float det_cov = cov.x * cov.z - cov.y * cov.y;
+	cov.x += h_var;
+	cov.z += h_var;
+	const float det_cov_plus_h_cov = cov.x * cov.z - cov.y * cov.y;
+	float h_convolution_scaling = 1.0f;
+
+	if(antialiasing)
+		h_convolution_scaling = sqrt(max(0.000025f, det_cov / det_cov_plus_h_cov)); // max for numerical stability
 
   // Invert covariance (EWA algorithm)
-  float det = (cov.x * cov.z - cov.y * cov.y);
+  // Reuse det_cov_plus_h_cov instead of recomputing det
+  float det = det_cov_plus_h_cov;
   if (det == 0.0f)
     return;
   float det_inv = 1.f / det;
@@ -311,7 +323,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
   radii[idx] = my_radius;
   points_xy_image[idx] = point_image;
   // Inverse 2D covariance and opacity neatly pack into one float4
-  conic_opacity[idx] = { conic.x, conic.y, conic.z, opacities[idx] };
+  conic_opacity[idx] = { conic.x, conic.y, conic.z, opacities[idx] * h_convolution_scaling };
   tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
 }
 
@@ -337,7 +349,9 @@ renderCUDA(
   float* __restrict__ out_color,
   float* __restrict__ out_depth,
   float* __restrict__ out_norm,
-  float* __restrict__ out_extra)
+  float* __restrict__ out_extra,
+  float* __restrict__ max_influence,
+  unsigned long long* __restrict__ max_influence_packed)
 {
   // Identify current tile and associated min/max pixel range.
   auto block = cg::this_thread_block();
@@ -370,8 +384,9 @@ renderCUDA(
   float C[CHANNELS] = { 0 };
   float D = 0;
   float N[3] = {0};
-  float E[MAX_EXTRA_DIMS] = {0};
-  // We assure the extra feature dim ED <= 8
+  extern __shared__ float shared_extra[];
+  float* E = shared_extra + block.thread_rank() * ED;
+  for (int ch = 0; ch < ED; ch++) E[ch] = 0.0f;
 
   // Iterate over batches until all done or range is complete
   for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -411,7 +426,7 @@ renderCUDA(
       // Obtain alpha by multiplying with Gaussian opacity
       // and its exponential falloff from mean.
       // Avoid numerical instabilities (see paper appendix). 
-      float alpha = min(0.99f, con_o.w * exp(power));
+      float alpha = min(0.999f, con_o.w * exp(power));
       if (alpha < 1.0f / 255.0f)
         continue;
       float test_T = T * (1 - alpha);
@@ -422,13 +437,32 @@ renderCUDA(
       }
 
       // Eq. (3) from 3D Gaussian splatting paper.
+      float influence = alpha * T;
       for (int ch = 0; ch < CHANNELS; ch++)
-        C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
-      D += depths[collected_id[j]] * alpha * T;
+        C[ch] += features[collected_id[j] * CHANNELS + ch] * influence;
+      D += depths[collected_id[j]] * influence;
       for (int ch = 0; ch < 3; ch++)
-        N[ch] += norms[collected_id[j] * 3 + ch] * alpha * T;
+        N[ch] += norms[collected_id[j] * 3 + ch] * influence;
       for(int ch = 0; ch < ED; ch++)
-        E[ch] += extras[collected_id[j] * ED + ch] * alpha * T;
+        E[ch] += extras[collected_id[j] * ED + ch] * influence;
+
+      // Track maximum per-pixel influence for each Gaussian.
+      // For non-negative floats, __float_as_int preserves ordering,
+      // so atomicMax on the int representation gives the float max.
+      // Per-Gaussian max rendering weight over ALL pixels (2026-09-12: the previous
+      // 4 px box around the projected centre was dropped so this matches the planar
+      // kernel's definition; the box-local value is what fm_dg / repro_960 trained with).
+      atomicMax((int*)&max_influence[collected_id[j]], __float_as_int(influence));
+
+      // Unguarded max over ALL pixels of the view, packed with the pixel it occurred at
+      // (PlugGS-Loc's w~ and its argmax pixel j*). The float bits of a non-negative
+      // influence sit in the high 32 bits so a single 64-bit atomicMax orders by influence
+      // first; the low 32 bits carry the pixel id and break ties deterministically.
+      {
+        unsigned long long key = ((unsigned long long)__float_as_uint(influence) << 32) | (unsigned long long)pix_id;
+        atomicMax(&max_influence_packed[collected_id[j]], key);
+      }
+
       T = test_T;
 
       // Keep track of last range entry to update this
@@ -473,9 +507,12 @@ void FORWARD::render(
   float* out_color,
   float* out_depth,
   float* out_norm,
-  float* out_extra)
+  float* out_extra,
+  float* max_influence,
+  unsigned long long* max_influence_packed)
 {
-  renderCUDA<NUM_CHANNELS> << <grid, block >> > (
+  size_t shared_mem_size = block.x * block.y * ED * sizeof(float);
+  renderCUDA<NUM_CHANNELS> << <grid, block, shared_mem_size >> > (
     ranges,
     point_list,
     W, H, ED,
@@ -491,7 +528,9 @@ void FORWARD::render(
     out_color,
     out_depth,
     out_norm,
-    out_extra);
+    out_extra,
+    max_influence,
+    max_influence_packed);
 }
 
 void FORWARD::preprocess(int P, int D, int M,
@@ -517,10 +556,11 @@ void FORWARD::preprocess(int P, int D, int M,
   float* cov3Ds,
   float* norm3Ds,
   float* rgb,
-  float4* conic_opacity,
-  const dim3 grid,
-  uint32_t* tiles_touched,
-  bool prefiltered)
+    float4* conic_opacity,
+    const dim3 grid,
+    uint32_t* tiles_touched,
+    bool prefiltered,
+    bool antialiasing)
 {
   preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
     P, D, M,
@@ -549,6 +589,7 @@ void FORWARD::preprocess(int P, int D, int M,
     conic_opacity,
     grid,
     tiles_touched,
-    prefiltered
+    prefiltered,
+    antialiasing
     );
 }

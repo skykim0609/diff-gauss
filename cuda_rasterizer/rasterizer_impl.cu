@@ -215,18 +215,24 @@ int CudaRasterizer::Rasterizer::forward(
   const float* viewmatrix,
   const float* projmatrix,
   const float* cam_pos,
-  const float tan_fovx, const float tan_fovy,
+  const float Fx, const float Fy,
+  const float Cx, const float Cy,
   const bool prefiltered,
   float* out_color,
   float* out_depth,
   float* out_norm,
   float* out_alpha,
   float* out_extra,
+  float* max_influence,
+  unsigned long long* max_influence_packed,
   int* radii,
-  bool debug)
+  bool debug,
+  bool antialiasing)
 {
-  const float focal_y = height / (2.0f * tan_fovy);
-  const float focal_x = width / (2.0f * tan_fovx);
+  // const float focal_x = Fx;
+  // const float focal_y = Fy;
+  const float tan_fovx = fmaxf(Cx, width - Cx) / Fx;
+  const float tan_fovy = fmaxf(Cy, height - Cy) / Fy;
 
   size_t chunk_size = required<GeometryState>(P);
   char* chunkptr = geometryBuffer(chunk_size);
@@ -261,7 +267,7 @@ int CudaRasterizer::Rasterizer::forward(
     viewmatrix, projmatrix,
     (glm::vec3*)cam_pos,
     width, height,
-    focal_x, focal_y,
+    Fx, Fy,
     tan_fovx, tan_fovy,
     radii,
     geomState.means2D,
@@ -272,7 +278,8 @@ int CudaRasterizer::Rasterizer::forward(
     geomState.conic_opacity,
     tile_grid,
     geomState.tiles_touched,
-    prefiltered
+    prefiltered,
+    antialiasing
   ), debug)
 
   // Compute prefix sum over full list of touched tile counts by Gaussians
@@ -280,8 +287,13 @@ int CudaRasterizer::Rasterizer::forward(
   CHECK_CUDA(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size, geomState.tiles_touched, geomState.point_offsets, P), debug)
 
   // Retrieve total number of Gaussian instances to launch and resize aux buffers
+  // Use direct cudaMemcpy (faster than CHECK_CUDA wrapper for this simple operation)
   int num_rendered;
-  CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
+  if (debug) {
+    CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
+  } else {
+    cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost);
+  }
 
   size_t binning_chunk_size = required<BinningState>(num_rendered);
   char* binning_chunkptr = binningBuffer(binning_chunk_size);
@@ -340,7 +352,9 @@ int CudaRasterizer::Rasterizer::forward(
     out_color,
     out_depth,
     out_norm,
-    out_extra), debug)
+    out_extra,
+    max_influence,
+    max_influence_packed), debug)
 
   return num_rendered;
 }
@@ -363,7 +377,8 @@ void CudaRasterizer::Rasterizer::backward(
   const float* viewmatrix,
   const float* projmatrix,
   const float* campos,
-  const float tan_fovx, const float tan_fovy,
+  const float Fx, const float Fy,
+  const float Cx, const float Cy,
   const int* radii,
   char* geom_buffer,
   char* binning_buffer,
@@ -385,15 +400,19 @@ void CudaRasterizer::Rasterizer::backward(
   float* dL_dsh,
   float* dL_dscale,
   float* dL_drot,
-  float* dL_dextra,
-  bool debug)
+      float* dL_dextra,
+      bool debug,
+      bool stop_grad_from_extras,
+      bool antialiasing)
 {
   GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
   BinningState binningState = BinningState::fromChunk(binning_buffer, R);
   ImageState imgState = ImageState::fromChunk(img_buffer, width * height);
 
-  const float focal_y = height / (2.0f * tan_fovy);
-  const float focal_x = width / (2.0f * tan_fovx);
+  // const float focal_x = Fx;
+  // const float focal_y = Fy;
+  const float tan_fovx = fmaxf(Cx, width - Cx) / Fx;
+  const float tan_fovy = fmaxf(Cy, height - Cy) / Fy;
 
   const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
   const dim3 block(BLOCK_X, BLOCK_Y, 1);
@@ -429,7 +448,8 @@ void CudaRasterizer::Rasterizer::backward(
     dL_dcolor,
     dL_ddepth,
     dL_dnorm3D,
-    dL_dextra), debug)
+    dL_dextra,
+    stop_grad_from_extras), debug)
 
   // Take care of the rest of preprocessing. Was the precomputed covariance
   // given to us or a scales/rot pair? If precomputed, pass that. If not,
@@ -448,7 +468,7 @@ void CudaRasterizer::Rasterizer::backward(
     (norm3Ds_precomp != nullptr),
     viewmatrix,
     projmatrix,
-    focal_x, focal_y,
+    Fx, Fy,
     tan_fovx, tan_fovy,
     (glm::vec3*)campos,
     (float3*)dL_dmean2D,
@@ -460,5 +480,8 @@ void CudaRasterizer::Rasterizer::backward(
     (glm::vec3*)dL_dnorm3D,
     dL_dsh,
     (glm::vec3*)dL_dscale,
-    (glm::vec4*)dL_drot), debug)
+    (glm::vec4*)dL_drot,
+    geomState.conic_opacity,
+    dL_dopacity,
+    antialiasing), debug)
 }

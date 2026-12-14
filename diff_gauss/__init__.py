@@ -18,6 +18,24 @@ def cpu_deep_copy_tuple(input_tuple):
     copied_tensors = [item.cpu().clone() if isinstance(item, torch.Tensor) else item for item in input_tuple]
     return tuple(copied_tensors)
 
+class GaussianRasterizationSettings(NamedTuple):
+    image_height: int
+    image_width: int 
+    Fx : float
+    Fy : float
+    Cx : float
+    Cy : float
+    bg : torch.Tensor
+    scale_modifier : float
+    viewmatrix : torch.Tensor
+    projmatrix : torch.Tensor
+    sh_degree : int
+    campos : torch.Tensor
+    prefiltered : bool
+    debug : bool
+    stop_grad_from_extras : bool = True
+    antialiasing : bool = False
+
 def rasterize_gaussians(
     means3D,
     means2D,
@@ -31,7 +49,7 @@ def rasterize_gaussians(
     extra_attrs,
     raster_settings,
 ):
-    color, depth, norm, alpha, radii, extra = _RasterizeGaussians.apply(
+    color, depth, norm, alpha, radii, extra, max_influence, max_influence_packed = _RasterizeGaussians.apply(
         means3D,
         means2D,
         sh,
@@ -47,7 +65,26 @@ def rasterize_gaussians(
     
     norm = torch.nn.functional.normalize(norm, p=2, dim=0)
     # 3, H, W
-    return color, depth, norm, alpha, radii, extra
+    return color, depth, norm, alpha, radii, extra, max_influence, max_influence_packed
+
+
+def unpack_max_influence(packed: torch.Tensor):
+    """Decode the kernel's packed per-Gaussian (max influence, argmax pixel) buffer.
+
+    Args:
+        packed: ``(N,)`` int64 from the forward pass: high 32 bits are the float bits of the
+            max ``alpha * T`` over **all** pixels of the view, low 32 bits the linear pixel id
+            (``y * W + x``) where it occurred. ``0`` means the Gaussian never contributed.
+
+    Returns:
+        ``(max_influence_full (N,) float32, pixel_id (N,) int32)``; ``pixel_id`` is ``-1``
+        where the Gaussian contributed nowhere.
+    """
+    hi = torch.bitwise_right_shift(packed, 32).to(torch.int32)          # float bits (non-negative)
+    lo = torch.bitwise_and(packed, 0xFFFFFFFF).to(torch.int32)
+    influence = hi.view(torch.float32)
+    pixel_id = torch.where(influence > 0, lo, torch.full_like(lo, -1))
+    return influence, pixel_id
 
 class _RasterizeGaussians(torch.autograd.Function):
     @staticmethod
@@ -66,7 +103,8 @@ class _RasterizeGaussians(torch.autograd.Function):
         raster_settings,
     ):
         # restrict the length of extra attr values to avoid dynamically sized shared memory allocation
-        assert extra_attrs.shape[0] == 0 or extra_attrs.shape[1] <= 34
+        if extra_attrs.numel() > 0:
+            assert extra_attrs.shape[1] <= 96
         # Restructure arguments the way that the C++ lib expects them
         args = (
             raster_settings.bg, 
@@ -82,37 +120,40 @@ class _RasterizeGaussians(torch.autograd.Function):
             extra_attrs.shape[1] if extra_attrs.shape[0] != 0 else 0,
             raster_settings.viewmatrix,
             raster_settings.projmatrix,
-            raster_settings.tanfovx,
-            raster_settings.tanfovy,
+            raster_settings.Fx,
+            raster_settings.Fy,
+            raster_settings.Cx,
+            raster_settings.Cy,
             raster_settings.image_height,
             raster_settings.image_width,
             sh,
             raster_settings.sh_degree,
             raster_settings.campos,
             raster_settings.prefiltered,
-            raster_settings.debug
+            raster_settings.debug,
+            raster_settings.antialiasing
         )
 
         # Invoke C++/CUDA rasterizer
         if raster_settings.debug:
             cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
             try:
-                num_rendered, color, depth, norm, alpha, radii, extra, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+                num_rendered, color, depth, norm, alpha, radii, extra, max_influence, max_influence_packed, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
             except Exception as ex:
                 torch.save(cpu_args, "snapshot_fw.dump")
                 print("\nAn error occured in forward. Please forward snapshot_fw.dump for debugging.")
                 raise ex
         else:
-            num_rendered, color, depth, norm, alpha, radii, extra, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+            num_rendered, color, depth, norm, alpha, radii, extra, max_influence, max_influence_packed, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
 
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
         ctx.save_for_backward(colors_precomp, means3D, scales, rotations, cov3Ds_precomp, norm3Ds_precomp, radii, extra_attrs, sh, geomBuffer, binningBuffer, imgBuffer, alpha)
-        return color, depth, norm, alpha, radii, extra
+        return color, depth, norm, alpha, radii, extra, max_influence, max_influence_packed
 
     @staticmethod
-    def backward(ctx, grad_out_color, grad_out_depth, grad_out_norm, grad_out_alpha, _, grad_out_extra):
+    def backward(ctx, grad_out_color, grad_out_depth, grad_out_norm, grad_out_alpha, _, grad_out_extra, _grad_max_influence, _grad_packed):
 
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
@@ -132,8 +173,10 @@ class _RasterizeGaussians(torch.autograd.Function):
                 norm3Ds_precomp,
                 raster_settings.viewmatrix, 
                 raster_settings.projmatrix, 
-                raster_settings.tanfovx, 
-                raster_settings.tanfovy, 
+                raster_settings.Fx,
+                raster_settings.Fy,
+                raster_settings.Cx,
+                raster_settings.Cy,
                 grad_out_color, 
                 grad_out_depth,
                 grad_out_norm,
@@ -147,7 +190,9 @@ class _RasterizeGaussians(torch.autograd.Function):
                 binningBuffer,
                 imgBuffer,
                 alpha,
-                raster_settings.debug)
+                raster_settings.debug,
+                raster_settings.stop_grad_from_extras,
+                raster_settings.antialiasing)
 
         # Compute gradients for relevant tensors by invoking backward method
         if raster_settings.debug:
@@ -174,22 +219,8 @@ class _RasterizeGaussians(torch.autograd.Function):
             grad_extra_attrs,
             None
         )
-
         return grads
 
-class GaussianRasterizationSettings(NamedTuple):
-    image_height: int
-    image_width: int 
-    tanfovx : float
-    tanfovy : float
-    bg : torch.Tensor
-    scale_modifier : float
-    viewmatrix : torch.Tensor
-    projmatrix : torch.Tensor
-    sh_degree : int
-    campos : torch.Tensor
-    prefiltered : bool
-    debug : bool
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):
@@ -207,7 +238,13 @@ class GaussianRasterizer(nn.Module):
             
         return visible
 
-    def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3Ds_precomp = None, norm3Ds_precomp=None, extra_attrs=None):
+    def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3Ds_precomp = None, norm3Ds_precomp=None, extra_attrs=None,
+                return_max_pixel: bool = False):
+        """Rasterize. With ``return_max_pixel=True`` two extra tensors follow the legacy
+        7-tuple: ``max_influence_full`` (max alpha*T over all pixels, unguarded) and
+        ``max_pixel_id`` (linear pixel id of that max, -1 if none) — see
+        :func:`unpack_max_influence`. The legacy ``max_influence`` (5th-from-last) is still
+        the value tracked within a 4 px box around the projected centre."""
         
         raster_settings = self.raster_settings
 
@@ -235,7 +272,7 @@ class GaussianRasterizer(nn.Module):
         if extra_attrs is None:
             extra_attrs = torch.Tensor([])
         # Invoke C++/CUDA rasterization routine
-        return rasterize_gaussians(
+        outs = rasterize_gaussians(
             means3D,
             means2D,
             shs,
@@ -248,4 +285,39 @@ class GaussianRasterizer(nn.Module):
             extra_attrs,
             raster_settings, 
         )
+        if return_max_pixel:
+            *head, packed = outs
+            max_influence_full, max_pixel_id = unpack_max_influence(packed)
+            return tuple(head) + (max_influence_full, max_pixel_id)
+        # Legacy 7-tuple: (color, depth, norm, alpha, radii, extra, max_influence)
+        return outs[:7]
+
+
+class SparseGaussianAdam(torch.optim.Adam):
+    def __init__(self, params, lr, eps):
+        super().__init__(params=params, lr=lr, eps=eps)
+    
+    @torch.no_grad()
+    def step(self, visibility, N):
+        for group in self.param_groups:
+            lr = group["lr"]
+            eps = group["eps"]
+
+            assert len(group["params"]) == 1, "more than one tensor in group"
+            param = group["params"][0]
+            if param.grad is None:
+                continue
+
+            # Lazy state initialization
+            state = self.state[param]
+            if len(state) == 0:
+                state['step'] = torch.tensor(0.0, dtype=torch.float32)
+                state['exp_avg'] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                state['exp_avg_sq'] = torch.zeros_like(param, memory_format=torch.preserve_format)
+
+            stored_state = self.state.get(param, None)
+            exp_avg = stored_state["exp_avg"]
+            exp_avg_sq = stored_state["exp_avg_sq"]
+            M = param.numel() // N
+            _C.adamUpdate(param, param.grad, exp_avg, exp_avg_sq, visibility, lr, 0.9, 0.999, eps, N, M)
 

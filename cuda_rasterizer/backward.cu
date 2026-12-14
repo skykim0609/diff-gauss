@@ -15,6 +15,8 @@
 #include <cooperative_groups/reduce.h>
 namespace cg = cooperative_groups;
 
+__device__ __forceinline__ float sq(float x) { return x * x; }
+
 // Backward pass for conversion of spherical harmonics to RGB for
 // each Gaussian.
 __device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* shs, const bool* clamped, const glm::vec3* dL_dcolor, glm::vec3* dL_dmeans, glm::vec3* dL_dshs)
@@ -145,12 +147,15 @@ __global__ void computeCov2DCUDA(int P,
   const float3* means,
   const int* radii,
   const float* cov3Ds,
-  const float h_x, float h_y,
+  const float focal_x, float focal_y,
   const float tan_fovx, float tan_fovy,
   const float* view_matrix,
   const float* dL_dconics,
   float3* dL_dmeans,
-  float* dL_dcov)
+  float* dL_dcov,
+  const float4* conic_opacity,
+  float* dL_dopacity,
+  bool antialiasing)
 {
   auto idx = cg::this_grid().thread_rank();
   if (idx >= P || !(radii[idx] > 0))
@@ -175,8 +180,8 @@ __global__ void computeCov2DCUDA(int P,
   const float x_grad_mul = txtz < -limx || txtz > limx ? 0 : 1;
   const float y_grad_mul = tytz < -limy || tytz > limy ? 0 : 1;
 
-  glm::mat3 J = glm::mat3(h_x / t.z, 0.0f, -(h_x * t.x) / (t.z * t.z),
-    0.0f, h_y / t.z, -(h_y * t.y) / (t.z * t.z),
+  glm::mat3 J = glm::mat3(focal_x / t.z, 0.0f, -(focal_x * t.x) / (t.z * t.z),
+    0.0f, focal_y / t.z, -(focal_y * t.y) / (t.z * t.z),
     0, 0, 0);
 
   glm::mat3 W = glm::mat3(
@@ -194,58 +199,115 @@ __global__ void computeCov2DCUDA(int P,
   glm::mat3 cov2D = glm::transpose(T) * glm::transpose(Vrk) * T;
 
   // Use helper variables for 2D covariance entries. More compact.
-  float a = cov2D[0][0] += 0.3f;
-  float b = cov2D[0][1];
-  float c = cov2D[1][1] += 0.3f;
+	float c_xx = cov2D[0][0];
+	float c_xy = cov2D[0][1];
+	float c_yy = cov2D[1][1];
+	
+	constexpr float h_var = 0.3f;
+	float d_inside_root = 0.f;
+	float det_cov_plus_h_cov;
 
-  float denom = a * c - b * b;
-  float dL_da = 0, dL_db = 0, dL_dc = 0;
-  float denom2inv = 1.0f / ((denom * denom) + 0.0000001f);
+  ////////////////// Antialiasing //////////////////
+	// Undilated entries: the closed-form derivative of the compensation ratio below is
+	// taken w.r.t. these, not the +h_var ones (using the dilated values blows the term up
+	// for tiny Gaussians, where the ratio is far from 1 and the term matters most).
+	const float x0 = c_xx;
+	const float y0 = c_yy;
+	if(antialiasing)
+	{
+		const float det_cov = c_xx * c_yy - c_xy * c_xy;
+		c_xx += h_var;
+		c_yy += h_var;
+		det_cov_plus_h_cov = c_xx * c_yy - c_xy * c_xy;
+		const float h_convolution_scaling = sqrt(max(0.000025f, det_cov / det_cov_plus_h_cov)); // max for numerical stability
+		const float dL_dopacity_v = dL_dopacity[idx];
+		// Extract original opacity from conic_opacity (stored as opacity * h_convolution_scaling in forward)
+		const float original_opacity = conic_opacity[idx].w / h_convolution_scaling;
+		const float d_h_convolution_scaling = dL_dopacity_v * original_opacity;
+		dL_dopacity[idx] = dL_dopacity_v * h_convolution_scaling;
+		d_inside_root = (det_cov / det_cov_plus_h_cov) <= 0.000025f ? 0.f : d_h_convolution_scaling / (2 * h_convolution_scaling);
+	} 
+	else
+	{
+		c_xx += h_var;
+		c_yy += h_var;
+		det_cov_plus_h_cov = c_xx * c_yy - c_xy * c_xy;
+	}
 
-  if (denom2inv != 0)
-  {
-    // Gradients of loss w.r.t. entries of 2D covariance matrix,
-    // given gradients of loss w.r.t. conic matrix (inverse covariance matrix).
-    // e.g., dL / da = dL / d_conic_a * d_conic_a / d_a
-    dL_da = denom2inv * (-c * c * dL_dconic.x + 2 * b * c * dL_dconic.y + (denom - a * c) * dL_dconic.z);
-    dL_dc = denom2inv * (-a * a * dL_dconic.z + 2 * a * b * dL_dconic.y + (denom - a * c) * dL_dconic.x);
-    dL_db = denom2inv * 2 * (b * c * dL_dconic.x - (denom + 2 * b * b) * dL_dconic.y + a * b * dL_dconic.z);
+  float dL_dc_xx = 0;
+	float dL_dc_xy = 0;
+	float dL_dc_yy = 0;
+	if(antialiasing)
+	{
+		// https://www.wolframalpha.com/input?i=d+%28%28x*y+-+z%5E2%29%2F%28%28x%2Bw%29*%28y%2Bw%29+-+z%5E2%29%29+%2Fdx
+		// https://www.wolframalpha.com/input?i=d+%28%28x*y+-+z%5E2%29%2F%28%28x%2Bw%29*%28y%2Bw%29+-+z%5E2%29%29+%2Fdz
+		const float x = x0;
+		const float y = y0;
+		const float z = c_xy;
+		const float w = h_var;
+		// (w^2 + w (x + y) + x y - z^2) == det(cov + w I) == det_cov_plus_h_cov
+		const float denom_f = d_inside_root / sq(det_cov_plus_h_cov);
+		const float dL_dx = w * (w * y + y * y + z * z) * denom_f;
+		const float dL_dy = w * (w * x + x * x + z * z) * denom_f;
+		const float dL_dz = -2.f * w * z * (w + x + y) * denom_f;
+		dL_dc_xx = dL_dx;
+		dL_dc_yy = dL_dy;
+		dL_dc_xy = dL_dz;
+	}
+	
+	// Reuse det_cov_plus_h_cov instead of recomputing denom
+	float denom = det_cov_plus_h_cov;
 
-    // Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry, 
-    // given gradients w.r.t. 2D covariance matrix (diagonal).
-    // cov2D = transpose(T) * transpose(Vrk) * T;
-    dL_dcov[6 * idx + 0] = (T[0][0] * T[0][0] * dL_da + T[0][0] * T[1][0] * dL_db + T[1][0] * T[1][0] * dL_dc);
-    dL_dcov[6 * idx + 3] = (T[0][1] * T[0][1] * dL_da + T[0][1] * T[1][1] * dL_db + T[1][1] * T[1][1] * dL_dc);
-    dL_dcov[6 * idx + 5] = (T[0][2] * T[0][2] * dL_da + T[0][2] * T[1][2] * dL_db + T[1][2] * T[1][2] * dL_dc);
+	float denom2inv = 1.0f / ((denom * denom) + 0.0000001f);
 
-    // Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry, 
-    // given gradients w.r.t. 2D covariance matrix (off-diagonal).
-    // Off-diagonal elements appear twice --> double the gradient.
-    // cov2D = transpose(T) * transpose(Vrk) * T;
-    dL_dcov[6 * idx + 1] = 2 * T[0][0] * T[0][1] * dL_da + (T[0][0] * T[1][1] + T[0][1] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][1] * dL_dc;
-    dL_dcov[6 * idx + 2] = 2 * T[0][0] * T[0][2] * dL_da + (T[0][0] * T[1][2] + T[0][2] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][2] * dL_dc;
-    dL_dcov[6 * idx + 4] = 2 * T[0][2] * T[0][1] * dL_da + (T[0][1] * T[1][2] + T[0][2] * T[1][1]) * dL_db + 2 * T[1][1] * T[1][2] * dL_dc;
-  }
-  else
-  {
-    for (int i = 0; i < 6; i++)
-      dL_dcov[6 * idx + i] = 0;
-  }
+	if (denom2inv != 0)
+	{
+		// Gradients of loss w.r.t. entries of 2D covariance matrix,
+		// given gradients of loss w.r.t. conic matrix (inverse covariance matrix).
+		// e.g., dL / da = dL / d_conic_a * d_conic_a / d_a
+		
+		dL_dc_xx += denom2inv * (-c_yy * c_yy * dL_dconic.x + 2 * c_xy * c_yy * dL_dconic.y + (denom - c_xx * c_yy) * dL_dconic.z);
+		dL_dc_yy += denom2inv * (-c_xx * c_xx * dL_dconic.z + 2 * c_xx * c_xy * dL_dconic.y + (denom - c_xx * c_yy) * dL_dconic.x);
+		dL_dc_xy += denom2inv * 2 * (c_xy * c_yy * dL_dconic.x - (denom + 2 * c_xy * c_xy) * dL_dconic.y + c_xx * c_xy * dL_dconic.z);
+		
+		// Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry,
+		// given gradients w.r.t. 2D covariance matrix (diagonal).
+		// cov2D = transpose(T) * transpose(Vrk) * T;
+		dL_dcov[6 * idx + 0] = (T[0][0] * T[0][0] * dL_dc_xx + T[0][0] * T[1][0] * dL_dc_xy + T[1][0] * T[1][0] * dL_dc_yy);
+		dL_dcov[6 * idx + 3] = (T[0][1] * T[0][1] * dL_dc_xx + T[0][1] * T[1][1] * dL_dc_xy + T[1][1] * T[1][1] * dL_dc_yy);
+		dL_dcov[6 * idx + 5] = (T[0][2] * T[0][2] * dL_dc_xx + T[0][2] * T[1][2] * dL_dc_xy + T[1][2] * T[1][2] * dL_dc_yy);
+		
+		// Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry,
+		// given gradients w.r.t. 2D covariance matrix (off-diagonal).
+		// Off-diagonal elements appear twice --> double the gradient.
+		// cov2D = transpose(T) * transpose(Vrk) * T;
+		dL_dcov[6 * idx + 1] = 2 * T[0][0] * T[0][1] * dL_dc_xx + (T[0][0] * T[1][1] + T[0][1] * T[1][0]) * dL_dc_xy + 2 * T[1][0] * T[1][1] * dL_dc_yy;
+		dL_dcov[6 * idx + 2] = 2 * T[0][0] * T[0][2] * dL_dc_xx + (T[0][0] * T[1][2] + T[0][2] * T[1][0]) * dL_dc_xy + 2 * T[1][0] * T[1][2] * dL_dc_yy;
+		dL_dcov[6 * idx + 4] = 2 * T[0][2] * T[0][1] * dL_dc_xx + (T[0][1] * T[1][2] + T[0][2] * T[1][1]) * dL_dc_xy + 2 * T[1][1] * T[1][2] * dL_dc_yy;
+	}
+	else
+	{
+		for (int i = 0; i < 6; i++)
+			dL_dcov[6 * idx + i] = 0;
+	}
 
-  // Gradients of loss w.r.t. upper 2x3 portion of intermediate matrix T
-  // cov2D = transpose(T) * transpose(Vrk) * T;
-  float dL_dT00 = 2 * (T[0][0] * Vrk[0][0] + T[0][1] * Vrk[0][1] + T[0][2] * Vrk[0][2]) * dL_da +
-    (T[1][0] * Vrk[0][0] + T[1][1] * Vrk[0][1] + T[1][2] * Vrk[0][2]) * dL_db;
-  float dL_dT01 = 2 * (T[0][0] * Vrk[1][0] + T[0][1] * Vrk[1][1] + T[0][2] * Vrk[1][2]) * dL_da +
-    (T[1][0] * Vrk[1][0] + T[1][1] * Vrk[1][1] + T[1][2] * Vrk[1][2]) * dL_db;
-  float dL_dT02 = 2 * (T[0][0] * Vrk[2][0] + T[0][1] * Vrk[2][1] + T[0][2] * Vrk[2][2]) * dL_da +
-    (T[1][0] * Vrk[2][0] + T[1][1] * Vrk[2][1] + T[1][2] * Vrk[2][2]) * dL_db;
-  float dL_dT10 = 2 * (T[1][0] * Vrk[0][0] + T[1][1] * Vrk[0][1] + T[1][2] * Vrk[0][2]) * dL_dc +
-    (T[0][0] * Vrk[0][0] + T[0][1] * Vrk[0][1] + T[0][2] * Vrk[0][2]) * dL_db;
-  float dL_dT11 = 2 * (T[1][0] * Vrk[1][0] + T[1][1] * Vrk[1][1] + T[1][2] * Vrk[1][2]) * dL_dc +
-    (T[0][0] * Vrk[1][0] + T[0][1] * Vrk[1][1] + T[0][2] * Vrk[1][2]) * dL_db;
-  float dL_dT12 = 2 * (T[1][0] * Vrk[2][0] + T[1][1] * Vrk[2][1] + T[1][2] * Vrk[2][2]) * dL_dc +
-    (T[0][0] * Vrk[2][0] + T[0][1] * Vrk[2][1] + T[0][2] * Vrk[2][2]) * dL_db;
+	// Gradients of loss w.r.t. upper 2x3 portion of intermediate matrix T
+	// cov2D = transpose(T) * transpose(Vrk) * T;
+	float dL_dT00 = 2 * (T[0][0] * Vrk[0][0] + T[0][1] * Vrk[0][1] + T[0][2] * Vrk[0][2]) * dL_dc_xx +
+	(T[1][0] * Vrk[0][0] + T[1][1] * Vrk[0][1] + T[1][2] * Vrk[0][2]) * dL_dc_xy;
+	float dL_dT01 = 2 * (T[0][0] * Vrk[1][0] + T[0][1] * Vrk[1][1] + T[0][2] * Vrk[1][2]) * dL_dc_xx +
+	(T[1][0] * Vrk[1][0] + T[1][1] * Vrk[1][1] + T[1][2] * Vrk[1][2]) * dL_dc_xy;
+	float dL_dT02 = 2 * (T[0][0] * Vrk[2][0] + T[0][1] * Vrk[2][1] + T[0][2] * Vrk[2][2]) * dL_dc_xx +
+	(T[1][0] * Vrk[2][0] + T[1][1] * Vrk[2][1] + T[1][2] * Vrk[2][2]) * dL_dc_xy;
+	float dL_dT10 = 2 * (T[1][0] * Vrk[0][0] + T[1][1] * Vrk[0][1] + T[1][2] * Vrk[0][2]) * dL_dc_yy +
+	(T[0][0] * Vrk[0][0] + T[0][1] * Vrk[0][1] + T[0][2] * Vrk[0][2]) * dL_dc_xy;
+	float dL_dT11 = 2 * (T[1][0] * Vrk[1][0] + T[1][1] * Vrk[1][1] + T[1][2] * Vrk[1][2]) * dL_dc_yy +
+	(T[0][0] * Vrk[1][0] + T[0][1] * Vrk[1][1] + T[0][2] * Vrk[1][2]) * dL_dc_xy;
+	float dL_dT12 = 2 * (T[1][0] * Vrk[2][0] + T[1][1] * Vrk[2][1] + T[1][2] * Vrk[2][2]) * dL_dc_yy +
+	(T[0][0] * Vrk[2][0] + T[0][1] * Vrk[2][1] + T[0][2] * Vrk[2][2]) * dL_dc_xy;
+
+
+  /////////////////Antialiainsg
 
   // Gradients of loss w.r.t. upper 3x2 non-zero entries of Jacobian matrix
   // T = W * J
@@ -259,9 +321,9 @@ __global__ void computeCov2DCUDA(int P,
   float tz3 = tz2 * tz;
 
   // Gradients of loss w.r.t. transformed Gaussian mean t
-  float dL_dtx = x_grad_mul * -h_x * tz2 * dL_dJ02;
-  float dL_dty = y_grad_mul * -h_y * tz2 * dL_dJ12;
-  float dL_dtz = -h_x * tz2 * dL_dJ00 - h_y * tz2 * dL_dJ11 + (2 * h_x * t.x) * tz3 * dL_dJ02 + (2 * h_y * t.y) * tz3 * dL_dJ12;
+  float dL_dtx = x_grad_mul * -focal_x * tz2 * dL_dJ02;
+  float dL_dty = y_grad_mul * -focal_y * tz2 * dL_dJ12;
+  float dL_dtz = -focal_x * tz2 * dL_dJ00 - focal_y * tz2 * dL_dJ11 + (2 * focal_x * t.x) * tz3 * dL_dJ02 + (2 * focal_y * t.y) * tz3 * dL_dJ12;
 
   // Account for transformation of mean to t
   // t = transformPoint4x3(mean, view_matrix);
@@ -496,7 +558,8 @@ renderCUDA(
   float* __restrict__ dL_dcolors,
   float* __restrict__ dL_ddepths,
   float* __restrict__ dL_dnorm3Ds,
-  float* __restrict__ dL_dextras)
+  float* __restrict__ dL_dextras,
+  bool stop_grad_from_extras)
 {
   // We rasterize again. Compute necessary block info.
   auto block = cg::this_thread_block();
@@ -521,7 +584,6 @@ renderCUDA(
   __shared__ float collected_colors[C * BLOCK_SIZE];
   __shared__ float collected_depths[BLOCK_SIZE];
   __shared__ float collected_norms[3 * BLOCK_SIZE];
-  __shared__ float collected_extras[MAX_EXTRA_DIMS * BLOCK_SIZE];
 
   // In the forward, we stored the final value for T, the
   // product of all (1 - alpha) factors. 
@@ -537,12 +599,17 @@ renderCUDA(
   float accum_red = 0;
   float accum_ren[3] = { 0 };
   float accum_rea = 0;
-  float accum_ree[MAX_EXTRA_DIMS] = { 0 };
+  extern __shared__ float shared_mem[];
+  float* collected_extras = shared_mem;
+  float* accum_ree = shared_mem + BLOCK_SIZE * ED + block.thread_rank() * ED;
+  float* dL_dpixel_extra = shared_mem + 2 * BLOCK_SIZE * ED + block.thread_rank() * ED;
+  float* last_extra = shared_mem + 3 * BLOCK_SIZE * ED + block.thread_rank() * ED;
+  for (int i = 0; i < ED; i++) { accum_ree[i] = 0.0f; last_extra[i] = 0.0f; }
+
   float dL_dpixel[C];
   float dL_dpixel_depth;
   float dL_dpixel_norm[3];
   float dL_dpixel_alpha;
-  float dL_dpixel_extra[MAX_EXTRA_DIMS];
   if (inside) 
   {
     for (int i = 0; i < C; i++)
@@ -558,7 +625,6 @@ renderCUDA(
   float last_color[C] = { 0 };
   float last_depth = 0;
   float last_norm[3] = { 0 };
-  float last_extra[MAX_EXTRA_DIMS] = { 0 };
   // Gradient of pixel coordinate w.r.t. normalized 
   // screen-space viewport corrdinates (-1 to 1)
   const float ddelx_dx = 0.5 * W;
@@ -605,7 +671,7 @@ renderCUDA(
         continue;
 
       const float G = exp(power);
-      const float alpha = min(0.99f, con_o.w * G);
+      const float alpha = min(0.999f, con_o.w * G);
       if (alpha < 1.0f / 255.0f)
         continue;
 
@@ -664,7 +730,7 @@ renderCUDA(
         last_extra[ch] = e;
 
         const float dL_dextrach = dL_dpixel_extra[ch];
-        dL_dalpha += (e - accum_ree[ch]) * dL_dextrach;
+        if (!stop_grad_from_extras) dL_dalpha += (e - accum_ree[ch]) * dL_dextrach;
         // Update the gradients w.r.t. norm of the Gaussian. 
         // Atomic, since this pixel is just one of potentially
         // many that were affected by this Gaussian.
@@ -737,7 +803,10 @@ void BACKWARD::preprocess(
   glm::vec3* dL_dnorm3D,
   float* dL_dsh,
   glm::vec3* dL_dscale,
-  glm::vec4* dL_drot)
+  glm::vec4* dL_drot,
+  const float4* conic_opacity,
+  float* dL_dopacity,
+  bool antialiasing)
 {
   // Propagate gradients for the path of 2D conic matrix computation. 
   // Somewhat long, thus it is its own kernel rather than being part of 
@@ -755,7 +824,10 @@ void BACKWARD::preprocess(
     viewmatrix,
     dL_dconic,
     (float3*)dL_dmean3D,
-    dL_dcov3D);
+    dL_dcov3D,
+    conic_opacity,
+    dL_dopacity,
+    antialiasing);
 
   // Propagate gradients for remaining steps: finish 3D mean gradients,
   // propagate color gradients to SH (if desireD), propagate 3D covariance
@@ -810,9 +882,11 @@ void BACKWARD::render(
   float* dL_dcolors,
   float* dL_ddepths,
   float* dL_dnorm3Ds,
-  float* dL_dextras)
+  float* dL_dextras,
+  const bool stop_grad_from_extras)
 {
-  renderCUDA<NUM_CHANNELS> << <grid, block >> >(
+  size_t shared_mem_size = 4 * block.x * block.y * ED * sizeof(float);
+  renderCUDA<NUM_CHANNELS> << <grid, block, shared_mem_size >> >(
     ranges,
     point_list,
     W, H, ED,
@@ -836,5 +910,6 @@ void BACKWARD::render(
     dL_dcolors,
     dL_ddepths,
     dL_dnorm3Ds,
-    dL_dextras);
+    dL_dextras,
+    stop_grad_from_extras);
 }

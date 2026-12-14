@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <tuple>
 #include <string>
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
   const torch::Tensor& background,
   const torch::Tensor& means3D,
@@ -29,15 +29,18 @@ RasterizeGaussiansCUDA(
   const int attr_degree,
   const torch::Tensor& viewmatrix,
   const torch::Tensor& projmatrix,
-  const float tan_fovx, 
-  const float tan_fovy,
+  const float Fx,
+  const float Fy,
+  const float Cx,
+  const float Cy,
   const int image_height,
   const int image_width,
   const torch::Tensor& sh,
   const int degree,
   const torch::Tensor& campos,
-  const bool prefiltered,
-  const bool debug);
+    const bool prefiltered,
+    const bool debug,
+    const bool antialiasing = false);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
@@ -53,8 +56,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   const torch::Tensor& norm3Ds_precomp,
   const torch::Tensor& viewmatrix,
   const torch::Tensor& projmatrix,
-  const float tan_fovx, 
-  const float tan_fovy,
+  const float Fx,
+  const float Fy,
+  const float Cx,
+  const float Cy,
   const torch::Tensor& dL_dout_color,
   const torch::Tensor& dL_dout_depth,
   const torch::Tensor& dL_dout_norm,
@@ -68,9 +73,25 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   const torch::Tensor& binningBuffer,
   const torch::Tensor& imageBuffer,
   const torch::Tensor& out_alpha,
-  const bool debug);
+  const bool debug,
+  const bool stop_grad_from_extras,
+  const bool antialiasing = false);
 
 torch::Tensor markVisible(
   torch::Tensor& means3D,
   torch::Tensor& viewmatrix,
   torch::Tensor& projmatrix);
+
+void adamUpdate(
+  torch::Tensor &param,
+  torch::Tensor &param_grad,
+  torch::Tensor &exp_avg,
+  torch::Tensor &exp_avg_sq,
+  torch::Tensor &visible,
+  const float lr,
+  const float b1,
+  const float b2,
+  const float eps,
+  const uint32_t N,
+  const uint32_t M
+);

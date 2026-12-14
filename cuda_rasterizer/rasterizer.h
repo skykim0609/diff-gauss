@@ -48,15 +48,19 @@ namespace CudaRasterizer
       const float* viewmatrix,
       const float* projmatrix,
       const float* cam_pos,
-      const float tan_fovx, const float tan_fovy,
+      const float Fx, const float Fy,
+      const float Cx, const float Cy,
       const bool prefiltered,
       float* out_color,
       float* out_depth,
       float* out_norm,
       float* out_alpha,
       float* out_extra,
+      float* max_influence,
+      unsigned long long* max_influence_packed,
       int* radii,
-      bool debug = false);
+      bool debug = false,
+      bool antialiasing = false);
 
     static void backward(
       const int P, const int D, const int M, const int R, const int ED,
@@ -74,7 +78,8 @@ namespace CudaRasterizer
       const float* viewmatrix,
       const float* projmatrix,
       const float* campos,
-      const float tan_fovx, const float tan_fovy,
+      const float Fx, const float Fy,
+      const float Cx, const float Cy,
       const int* radii,
       char* geom_buffer,
       char* binning_buffer,
@@ -97,7 +102,9 @@ namespace CudaRasterizer
       float* dL_dscale,
       float* dL_drot,
       float* dL_dextra,
-      bool debug);
+      bool debug,
+      bool stop_grad_from_extras,
+      bool antialiasing = false);
   };
 };
 

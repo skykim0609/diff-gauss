@@ -17,7 +17,7 @@
 
 #define BLOCK_SIZE (BLOCK_X * BLOCK_Y)
 #define NUM_WARPS (BLOCK_SIZE/32)
-#define MAX_EXTRA_DIMS 34
+#define MAX_EXTRA_DIMS 64
 
 // Spherical harmonics coefficients
 __device__ const float SH_C0 = 0.28209479177387814f;
@@ -149,7 +149,7 @@ __forceinline__ __device__ bool in_frustum(int idx,
   // Bring points to screen space
   float4 p_hom = transformPoint4x4(p_orig, projmatrix);
   float p_w = 1.0f / (p_hom.w + 0.0000001f);
-  float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
+  //float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
   p_view = transformPoint4x3(p_orig, viewmatrix);
 
   if (p_view.z <= 0.2f)// || ((p_proj.x < -1.3 || p_proj.x > 1.3 || p_proj.y < -1.3 || p_proj.y > 1.3)))

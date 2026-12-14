@@ -45,7 +45,8 @@ namespace BACKWARD
     float* dL_dcolors,
     float* dL_ddepths,
     float* dL_dnorm3Ds,
-    float* dL_dextras);
+    float* dL_dextras,
+    const bool stop_grad_from_extras);
 
   void preprocess(
     int P, int D, int M,
@@ -73,7 +74,10 @@ namespace BACKWARD
     glm::vec3* dL_dnorm3D,
     float* dL_dsh,
     glm::vec3* dL_dscale,
-    glm::vec4* dL_drot);
+    glm::vec4* dL_drot,
+    const float4* conic_opacity,
+    float* dL_dopacity,
+    bool antialiasing);
 }
 
 #endif
